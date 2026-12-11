@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://tarekabdallaheg-glitch.github.io/tayyar-rider/sitemap.xml
