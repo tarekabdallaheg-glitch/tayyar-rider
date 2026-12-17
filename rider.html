@@ -1084,6 +1084,8 @@ const Tayyar = {
     this.state.orders.forEach(o => { if (!Array.isArray(o.calls)) o.calls = []; if (!Array.isArray(o.items)) o.items = []; if (o.urgent === undefined) o.urgent = false; if (o.notes === undefined) o.notes = ''; });
     if (!Array.isArray(this.state.archive)) this.state.archive = [];
     if (!Array.isArray(this.state.openingDebts)) this.state.openingDebts = [];
+    if (!Array.isArray(this.state.ledgerOrders)) this.state.ledgerOrders = [];
+    if (!Array.isArray(this.state.settlements)) this.state.settlements = [];
     if (this.state.sos === undefined) this.state.sos = null;
     if (s.intake_paused == null) s.intake_paused = false;
     if (s.feed_ok == null) s.feed_ok = true; // watcher feed health (simulated in the demo)
@@ -1808,23 +1810,108 @@ const Tayyar = {
     this.save();
     return true;
   },
-  /* Cash actually in the rider's pocket right now: today's collected cash
-     minus what he already handed over at a settlement confirm. */
+  /* Cash actually in the rider's pocket right now: collected cash minus
+     what he already handed over at a settlement confirm.
+     MID-SHIFT SETTLEMENT FIX (Tarek 2026-12-17): a settlement in the
+     middle of the shift used to make the orders it covered vanish from
+     every later settlement view, and old orders outside the 2-day live
+     window fell out of the ledger entirely — accounting could no longer
+     be audited («دقة الحسابات ضايعة»). The ledger therefore reads the
+     union of the live window (state.orders) and the old delivered-cash
+     orders the live layer loads separately (state.ledgerOrders), and
+     settlementLedger() below exposes due AND already-settled orders so
+     a second settlement still shows what the first one covered. */
+  allOrders() {
+    const seen = new Set(); const out = [];
+    (this.state.orders || []).concat(this.state.ledgerOrders || []).forEach(o => {
+      if (!o || seen.has(o.id)) return; seen.add(o.id); out.push(o);
+    });
+    return out;
+  },
   cashSettledMark(o) {
     return (o.manual_log || []).some(e => e && e.type === 'cash_settled');
+  },
+  cashSettledMarkAt(o) {
+    const marks = (o.manual_log || []).filter(e => e && e.type === 'cash_settled' && e.at);
+    return marks.length ? Math.max.apply(null, marks.map(e => e.at)) : null;
+  },
+  /* Settlement history for one rider, newest first: DB rows loaded by
+     the live layer (state.settlements) merged with this session's
+     activity entries (a settlement just confirmed is visible before its
+     DB row polls back). Deduped by rider+instant. */
+  settlementHistory(riderId) {
+    const byAt = new Map();
+    (this.state.settlements || []).forEach(s => {
+      if (s && s.rider_id === riderId && s.at) byAt.set(s.at, s);
+    });
+    (this.state.activity || []).forEach(a => {
+      if (a && a.type === 'settlement' && a.rider_id === riderId && a.at && !byAt.has(a.at))
+        byAt.set(a.at, a);
+    });
+    return Array.from(byAt.values()).sort((a, b) => b.at - a.at);
   },
   cashHeldOrders(riderId) {
     const r = this.riderById(riderId); if (!r) return [];
     /* Money ledger, not a day window: unsettled cash survives the 09:00
-       dispatcher-day rollover. Once order-level settlement marks exist
-       they are the truth (a late-syncing delivery is unmarked and still
-       due); before that, the legacy watermark covers old settlements. */
-    const mine = this.state.orders.filter(o => o.assigned_rider_id === riderId &&
+       dispatcher-day rollover AND the 2-day live window (ledgerOrders).
+       Due = delivered cash with no cash_settled mark, EXCEPT legacy
+       orders a pre-mark settlement already covered by watermark: once
+       marks existed the old rule ignored the watermark, so widening the
+       window would resurrect dozens of already-settled old orders as
+       due again (live proof 2026-12-17: 67 orders / 36,320.50 EGP for
+       one rider). An unmarked order is therefore due only when it was
+       delivered after the last settlement, or after the settlement
+       BEFORE the first mark-era settlement (it arrived late / sat
+       outside the window when that settlement ran, so it was never
+       covered), or in the same era as the marked orders themselves. */
+    const mine = this.allOrders().filter(o => o.assigned_rider_id === riderId &&
       o.status === 'delivered' && o.is_cash);
-    const marksExist = mine.some(o => this.cashSettledMark(o)) ||
-      (this.state.activity || []).some(a => a && a.type === 'settlement' && a.rider_id === riderId);
-    return mine.filter(o => !this.cashSettledMark(o) &&
-      (marksExist || (o.delivered_at || 0) > (r.cash_settled_at || 0)));
+    const watermark = r.cash_settled_at || 0;
+    const marked = mine.filter(o => this.cashSettledMark(o));
+    const history = this.settlementHistory(riderId);
+    /* Mark-era settlements are the ones that recorded their covered
+       order ids (or left marks); older DB rows have neither and only
+       ever covered by watermark. */
+    const markEraTimes = marked.map(o => this.cashSettledMarkAt(o))
+      .concat(history.filter(s => Array.isArray(s.cash_order_ids)).map(s => s.at))
+      .filter(t => t && isFinite(t));
+    const markEraStart = markEraTimes.length ? Math.min.apply(null, markEraTimes) : null;
+    const earliestMarkedDelivered = marked.length
+      ? Math.min.apply(null, marked.map(o => o.delivered_at || Infinity)) : null;
+    let prevWatermark = null;
+    if (markEraStart != null) {
+      const before = history.filter(s => s.at < markEraStart).map(s => s.at);
+      if (before.length) prevWatermark = Math.max.apply(null, before);
+    }
+    return mine.filter(o => {
+      if (this.cashSettledMark(o)) return false;
+      const deliveredAt = o.delivered_at || 0;
+      if (deliveredAt > watermark) return true;
+      if (prevWatermark != null) return deliveredAt > prevWatermark;
+      if (earliestMarkedDelivered != null && isFinite(earliestMarkedDelivered) &&
+          deliveredAt >= earliestMarkedDelivered) return true;
+      /* Late-syncing delivery around a mark-era settlement that covered
+         no (or other) orders: delivered just before it, never covered,
+         still due. The 48h bound keeps genuinely old legacy orders —
+         settled by watermark long before marks existed — from
+         resurrecting when settlement history is unavailable. */
+      if (markEraStart != null && deliveredAt > markEraStart - 48 * 3600e3) return true;
+      return false;
+    });
+  },
+  /* Full settlement ledger for the settlement page: what is due now,
+     what earlier settlements already covered (old orders included, with
+     the settlement instant that covered each), and the history — so a
+     mid-shift settlement never erases orders from accounting view. */
+  settlementLedger(riderId) {
+    const due = this.cashHeldOrders(riderId)
+      .slice().sort((a, b) => (a.delivered_at || 0) - (b.delivered_at || 0));
+    const dueIds = new Set(due.map(o => o.id));
+    const settled = this.allOrders()
+      .filter(o => o.assigned_rider_id === riderId && o.status === 'delivered' &&
+        o.is_cash && this.cashSettledMark(o) && !dueIds.has(o.id))
+      .sort((a, b) => (a.delivered_at || 0) - (b.delivered_at || 0));
+    return { due, settled, history: this.settlementHistory(riderId) };
   },
   cashHeld(riderId) {
     return this.cashHeldOrders(riderId).reduce((s, o) => s + cashOf(o), 0);
@@ -1851,12 +1938,20 @@ const Tayyar = {
     if (received != null && received !== '' && (!isFinite(Number(received)) || Number(received) < 0)) return null;
     const st = r.on_shift ? this.shiftSummary(riderId) : this.settlement(riderId);
     const debt = this.openingDebt(riderId);
-    const expected = Math.round((this.cashHeld(riderId) + debt) * 100) / 100;
+    /* The exact orders this settlement covers — old orders outside the
+       live window included via the ledger. Recorded on the entry so a
+       later settlement can still show what this one covered instead of
+       the orders vanishing from accounting view. */
+    const covered = this.cashHeldOrders(riderId);
+    const expected = Math.round((covered.reduce((s, o) => s + cashOf(o), 0) + debt) * 100) / 100;
     const got = (received == null || received === '') ? Math.max(0, expected) : Math.max(0, Number(received) || 0);
     const shortage = Math.round(Math.max(0, expected - got) * 100) / 100;
     const balance = Math.round((expected - got) * 100) / 100; // + shortage, - credit owed to rider
     const entry = { type: 'settlement', rider_id: riderId, delivered: st.delivered, fees: st.fees,
-      cash: expected, received: got, shortage: shortage, by: by || 'dispatcher', at: now() };
+      cash: expected, received: got, shortage: shortage, by: by || 'dispatcher', at: now(),
+      cash_orders: covered.length,
+      cash_order_ids: covered.map(o => o._uuid || o.id),
+      opening_debt: Math.round(debt * 100) / 100 };
     if (!Array.isArray(this.state.activity)) this.state.activity = [];
     this.state.activity.unshift(entry);
     r.cash_settled_at = entry.at; r.cash_settled_amount = got;
@@ -1864,12 +1959,12 @@ const Tayyar = {
        a partial remainder re-enters below as a fresh named debt */
     this.state.openingDebts = (this.state.openingDebts || []).filter(d => !(d.rider_id === riderId && (d.at || 0) <= entry.at));
     if (balance !== 0) this.state.openingDebts.push({ rider_id: riderId, name: r.name, amount: balance, at: entry.at, partial: true });
-    /* Mark every cash order this settlement covered (incl. legacy
-       watermark-covered ones) so late-syncing deliveries stay due. */
-    this.state.orders.filter(o => o.assigned_rider_id === riderId && o.status === 'delivered' &&
-      o.is_cash && (o.delivered_at || 0) <= entry.at && !this.cashSettledMark(o))
-      .forEach(o => { if (!Array.isArray(o.manual_log)) o.manual_log = [];
-        o.manual_log.push({ type: 'cash_settled', at: entry.at, by: by || 'dispatcher' }); });
+    /* Mark exactly the cash orders this settlement covered — no more:
+       legacy watermark-settled orders must not be re-attributed to this
+       settlement's amount, and in-transit orders stay unmarked so they
+       enter the NEXT settlement when delivered. */
+    covered.forEach(o => { if (!Array.isArray(o.manual_log)) o.manual_log = [];
+      o.manual_log.push({ type: 'cash_settled', at: entry.at, by: by || 'dispatcher' }); });
     this.save();
     return entry;
   },
@@ -2390,7 +2485,33 @@ Tayyar.load();
         data: ev.data || {}
       };
     });
-    var built = { riders: riders, orders: orders, activity: prev.activity || [], archive: archive, sos: sos, settings: settings, orderEvents: orderEvents, openingDebts: openingDebts };
+    /* Settlement ledger (mid-shift fix 2026-12-17): delivered CASH orders
+       older than the 2-day live window, kept OUT of state.orders so ops /
+       zones / forecast never see them — only the money ledger
+       (Tayyar.cashHeldOrders / settlementLedger) reads them, so old
+       unsettled orders stay due and settled ones stay auditable instead
+       of vanishing after a mid-shift settlement. */
+    var liveIds = {};
+    orders.forEach(function (o) { liveIds[o.id] = 1; });
+    var ledgerOrders = data.ledgerOrders == null
+      ? (prev.ledgerOrders || []).filter(function (o) { return !liveIds[o.id]; })
+      : (data.ledgerOrders || []).map(orderFromDb)
+        .filter(function (o) { return !liveIds[o.id]; });
+    /* Settlement history rows (durable money record) — the settlement
+       page shows previous settlements and the engine uses them to tell
+       legacy watermark-covered orders from late-arriving due ones. */
+    var settlements = data.settlements == null ? (prev.settlements || [])
+      : (data.settlements || []).map(function (s) {
+      return {
+        rider_id: localId('rider', s.rider_id), at: ms(s.at),
+        delivered: s.delivered || 0, fees: Number(s.fees) || 0,
+        cash: Number(s.cash) || 0,
+        received: s.received != null ? Number(s.received) : null,
+        shortage: s.shortage != null ? Number(s.shortage) : null,
+        actor: s.actor || '', note: s.note || ''
+      };
+    }).filter(function (s) { return s.at; });
+    var built = { riders: riders, orders: orders, ledgerOrders: ledgerOrders, settlements: settlements, activity: prev.activity || [], archive: archive, sos: sos, settings: settings, orderEvents: orderEvents, openingDebts: openingDebts };
     /* auxiliary server aggregates (item 35): all-history no-answer
        counts per customer phone + weekday/hour peak history. Fetched
        tolerantly by fetchAll; absent (pre-migration) = keep previous. */
@@ -2446,12 +2567,29 @@ Tayyar.load();
   }
   function fetchAll() {
     var since = new Date(Date.now() - 2 * 86400e3).toISOString();
+    var ledgerSince = new Date(Date.now() - 90 * 86400e3).toISOString();
     var dayStartIso = new Date(dayStartMs()).toISOString();
     return Promise.all([
       fetchRiders(),
       fetchOrders(since),
       fetchSettings(),
       api('GET', 'riders_app_day_archives?select=*&order=closed_at.desc&limit=14'),
+      /* settlement ledger: delivered cash orders up to 90 days back
+         (same lookback the rider app uses) so old unsettled orders do
+         not fall out of the money ledger with the 2-day window.
+         Tolerant: a failure keeps the previous ledger (buildState
+         receives [] only on a successful empty answer — on failure we
+         pass null and mergeProtect/buildState keep prev via data flag). */
+      api('GET', 'riders_app_orders?select=' + (ordersColsOk ? ORDER_COLS : '*') +
+        '&status=eq.delivered&is_cash=eq.true&delivered_at=gte.' + encodeURIComponent(ledgerSince) +
+        '&order=delivered_at.desc&limit=1000')
+        .catch(function () { return null; }),
+      /* settlement history (previous settlements stay visible/auditable) */
+      api('GET', 'riders_app_settlements?select=rider_id,delivered,fees,cash,received,shortage,actor,at,note&order=at.desc&limit=200')
+        .catch(function () {
+          return api('GET', 'riders_app_settlements?select=rider_id,delivered,fees,cash,actor,at,note&order=at.desc&limit=200')
+            .catch(function () { return null; });
+        }),
       /* auxiliary data: an events failure must never break hydration;
          scoped to the open day with an explicit column list + cap */
       api('GET', 'riders_app_order_events?select=id,order_id,type,actor,at,data&at=gte.' + encodeURIComponent(dayStartIso) + '&order=at.asc&limit=1000')
@@ -2461,7 +2599,7 @@ Tayyar.load();
          local fallbacks keep working. */
       api('GET', 'riders_app_no_answer_counts?select=*').catch(function () { return null; }),
       api('GET', 'riders_app_peak_history?select=*').catch(function () { return null; })
-    ]).then(function (res) { return { riders: res[0], orders: res[1], settings: res[2], archives: res[3], events: res[4], noAnswer: res[5], peakHistory: res[6] }; });
+    ]).then(function (res) { return { riders: res[0], orders: res[1], settings: res[2], archives: res[3], ledgerOrders: res[4], settlements: res[5], events: res[6], noAnswer: res[7], peakHistory: res[8] }; });
   }
 
   /* ---------------- diff push ----------------
@@ -2676,6 +2814,7 @@ Tayyar.load();
   }
 
   function setBaseline(listName, ent) {
+    if (!Array.isArray(lastPushed[listName])) lastPushed[listName] = [];
     var list = lastPushed[listName];
     for (var i = 0; i < list.length; i++) if (list[i].id === ent.id) { list[i] = clone(ent); return; }
     list.push(clone(ent));
@@ -2832,6 +2971,21 @@ Tayyar.load();
       }
       job(function () { return api('PATCH', 'riders_app_orders?id=eq.' + ouuid, opatch); },
         function () { setBaseline('orders', snap2); }, 'حفظ أوردر');
+    });
+
+    /* Settlement-ledger orders (old delivered cash outside the live
+       window): the only local change they can carry is a cash_settled
+       mark from settleRider — push manual_log so the mark is durable
+       and the order never becomes due again on another device. */
+    var prevLedger = {};
+    (lastPushed.ledgerOrders || []).forEach(function (o) { prevLedger[o.id] = o; });
+    (state.ledgerOrders || []).forEach(function (o) {
+      var old = prevLedger[o.id];
+      if (!old || !o._uuid) return;
+      if (jEq(o.manual_log, old.manual_log)) return;
+      var snapL = clone(o), luuid = o._uuid, logNow = clone(o.manual_log || []);
+      job(function () { return api('PATCH', 'riders_app_orders?id=eq.' + luuid, { manual_log: logNow }); },
+        function () { setBaseline('ledgerOrders', snapL); }, 'حفظ علامة تسوية');
     });
 
     /* Settings push — generalized spec (gap fix #5 + round B): every
@@ -3044,7 +3198,19 @@ Tayyar.load();
     (Tayyar.state.orders || []).forEach(function (lo) {
       if (!baseO[lo.id] && !merged.orders.some(function (x) { return x.id === lo.id; })) merged.orders.push(lo);
     });
+    /* ledger orders: an un-confirmed cash_settled mark (mid-shift
+       settlement just confirmed) must survive a poll the same way. */
+    var baseL = {}, keepBaseL = {};
+    (lastPushed.ledgerOrders || []).forEach(function (o) { baseL[o.id] = o; });
+    merged.ledgerOrders = (merged.ledgerOrders || []).map(function (mo) {
+      var local = (Tayyar.state.ledgerOrders || []).filter(function (x) { return x.id === mo.id; })[0];
+      if (local && baseL[mo.id] && !jEq(local.manual_log, baseL[mo.id].manual_log)) {
+        keepBaseL[mo.id] = baseL[mo.id]; return local;
+      }
+      return mo;
+    });
     var newBase = clone(merged);
+    (newBase.ledgerOrders || []).forEach(function (bo, i) { if (keepBaseL[bo.id]) newBase.ledgerOrders[i] = clone(keepBaseL[bo.id]); });
     newBase.riders.forEach(function (br, i) { if (keepBaseR[br.id]) newBase.riders[i] = clone(keepBaseR[br.id]); });
     newBase.orders.forEach(function (bo, i) { if (keepBaseO[bo.id]) newBase.orders[i] = clone(keepBaseO[bo.id]); });
     /* settings + SOS + opening debts get the same protection while
@@ -3125,7 +3291,7 @@ Tayyar.load();
   /* ---------------- boot ---------------- */
   var origSave = Tayyar.save.bind(Tayyar);
   window.TAYYAR_LIVE = true;
-  Tayyar.state = { riders: [], orders: [], activity: [], archive: [], sos: null,
+  Tayyar.state = { riders: [], orders: [], ledgerOrders: [], settlements: [], activity: [], archive: [], sos: null,
     settings: Object.assign({}, Tayyar.state.settings, { feed_ok: false, feed_state: 'LOADING' }) };
   try { localStorage.setItem('tayyar_demo_v1', JSON.stringify(Tayyar.state)); } catch (e) {}
 
