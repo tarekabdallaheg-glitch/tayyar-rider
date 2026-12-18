@@ -4473,7 +4473,15 @@ restoreSession();
       '#portalBlockMain{font-size:21px;font-weight:900;line-height:1.55}' +
       '#portalBlockSub{font-size:15.5px;font-weight:800;margin-top:3px}' +
       '#portalBlockBtn{margin-top:9px;background:#fff;color:#B71C1C;border:none;border-radius:9px;padding:8px 26px;font-weight:900;font-size:16px;cursor:pointer;min-height:42px}' +
-      'body.portal-blocked #sysStrip{top:150px}';
+      'body.portal-blocked #sysStrip{top:150px}' +
+      '#sosBlock{position:fixed;top:58px;left:0;right:0;margin-left:auto;margin-right:auto;width:calc(100% - 16px);max-width:760px;box-sizing:border-box;z-index:10000;display:none;background:#7F0000;color:#fff;border:3px solid #FF5252;border-radius:14px;padding:12px 14px;box-shadow:0 10px 34px rgba(0,0,0,.5)}' +
+      '#sosBlock.show{display:block}' +
+      '#sosBlockTitle{font-size:19px;font-weight:900;margin-bottom:8px}' +
+      '.sosRow{display:flex;align-items:center;gap:10px;background:rgba(255,255,255,.12);border-radius:10px;padding:8px 10px;margin-top:7px}' +
+      '.sosRowText{flex:1;min-width:0;font-weight:800;line-height:1.5}' +
+      '.sosCloseBtn,.sosCloseAllBtn{background:#fff;color:#7F0000;border:none;border-radius:9px;padding:8px 16px;font-weight:900;cursor:pointer;min-height:40px;flex:none}' +
+      '.sosCloseAllBtn{width:100%;margin-top:10px;font-size:16px}' +
+      'body.portal-blocked #sosBlock{top:205px}';
     document.head.appendChild(style);
 
     var strip = document.createElement('div');
@@ -4495,6 +4503,55 @@ restoreSession();
     var portalMain = document.getElementById('portalBlockMain');
     var portalSub = document.getElementById('portalBlockSub');
     var portalBtn = document.getElementById('portalBlockBtn');
+
+    /* SOS banner: every open SOS is visible with rider + time and can
+       be closed here. A stale SOS (>2h) stays visible for closing but
+       never sounds again. */
+    var sosBlock = document.createElement('div');
+    sosBlock.id = 'sosBlock';
+    document.body.appendChild(sosBlock);
+    var SOS_SOUND_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+    function sosEntries(st) {
+      return (typeof sosList === 'function' ? sosList(st) : []).slice().sort(function (a, b) { return (a.at || 0) - (b.at || 0); });
+    }
+    function freshSosEntries(st) {
+      var now = Date.now();
+      return sosEntries(st).filter(function (e) { return e.at && now - e.at <= SOS_SOUND_MAX_AGE_MS; });
+    }
+    function escSos(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+    function closeSos(riderId) {
+      try {
+        var st = Tayyar.state;
+        if (!st.sos) return;
+        if (riderId === '__all__') st.sos = {};
+        else if (Array.isArray(st.sos)) st.sos = st.sos.filter(function (e) { return e && e.rider_id !== riderId; });
+        else if (st.sos.rider_id === riderId) st.sos = {};
+        else delete st.sos[riderId];
+        stopAlarm('sos');
+        Tayyar.save();
+        renderSosBlock(Tayyar.state);
+        showToast('✅ اتقفلت الاستغاثة', 'info', 'normal');
+      } catch (e) {}
+    }
+    function renderSosBlock(st) {
+      if (IS_RIDER || mode(st) !== 'live') { sosBlock.className = ''; sosBlock.innerHTML = ''; return; }
+      var entries = sosEntries(st);
+      if (!entries.length) { sosBlock.className = ''; sosBlock.innerHTML = ''; return; }
+      var now = Date.now();
+      var html = '<div id="sosBlockTitle">🆘 استغاثة مفتوحة (' + entries.length + ')</div>';
+      entries.forEach(function (e) {
+        var stale = !e.at || now - e.at > SOS_SOUND_MAX_AGE_MS;
+        var when = e.at ? new Date(e.at).toLocaleString('ar-EG', { day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }) : 'وقت غير معروف';
+        html += '<div class="sosRow"><div class="sosRowText">' + escSos(riderName(st, e.rider_id)) + ' — ' + escSos(when) + (stale ? ' — <span>قديمة، الصوت واقف</span>' : '') + '</div><button type="button" class="sosCloseBtn" data-sos-close="' + escSos(e.rider_id) + '">قفل</button></div>';
+      });
+      if (entries.length > 1) html += '<button type="button" class="sosCloseAllBtn" data-sos-close="__all__">قفل كل الاستغاثات</button>';
+      if (sosBlock.innerHTML !== html) sosBlock.innerHTML = html;
+      sosBlock.className = 'show';
+    }
+    sosBlock.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('[data-sos-close]') : null;
+      if (b) closeSos(b.getAttribute('data-sos-close'));
+    });
 
     /* Manager-only quiet feed chip, appended into the page <header>:
        a status dot + label. Never a banner, never a sound, never any
@@ -5053,7 +5110,9 @@ restoreSession();
         renderFeedChip(st);
         animateStats();
         if (stripItem && stripItem.key.indexOf('feed@') === 0 && soundOK(st)) { startAlarm('feed', 'feed', 5000); }
-        if (hasSos(st) && !IS_RIDER && soundOK(st)) startAlarm('sos', 'sos', 3200);
+        renderSosBlock(st);
+        if (freshSosEntries(st).length && !IS_RIDER && soundOK(st)) startAlarm('sos', 'sos', 3200);
+        else stopAlarm('sos');
         return;
       }
 
@@ -5182,7 +5241,8 @@ restoreSession();
          SOS is open, and each rider's entry notifies ONCE — a second
          rider's SOS is never swallowed by the first one's flag. ---- */
       if (!IS_RIDER) {
-        var sosNow = (typeof sosList === 'function') ? sosList(st) : [];
+        var sosNow = freshSosEntries(st);
+        renderSosBlock(st);
         if (sosNow.length) {
           if (soundOK(st)) startAlarm('sos', 'sos', 3200);
           var alive = {};
